@@ -1,0 +1,655 @@
+--!strict
+-- main.lua: Lắp ghép QuestCatalog, BringMob, AutoStat & HUD lưu/khôi phục đầy đủ cấu hình
+
+local CoreGui = game:GetService("CoreGui")
+local HttpService = game:GetService("HttpService")
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local TeleportService = game:GetService("TeleportService")
+local UserInputService = game:GetService("UserInputService")
+local Workspace = game:GetService("Workspace")
+local VirtualInputManager = game:GetService("VirtualInputManager")
+
+local LocalPlayer = Players.LocalPlayer
+
+export type SeaId = "Sea1" | "Sea2" | "Sea3"
+
+export type QuestBracket = {
+	Id: string,
+	Sea: SeaId,
+	MinLevel: number,
+	MaxLevel: number,
+	QuestName: string,
+	QuestIndex: number,
+	EnemyName: string,
+	QuestGiverPos: Vector3,
+	FarmAnchorPos: Vector3,
+}
+
+export type StatCategory = "Melee" | "Defense" | "Sword" | "Gun" | "Demon Fruit"
+
+type PersistedHudState = {
+	PosX: number,
+	PosY: number,
+	Collapsed: boolean,
+	TargetStat: StatCategory,
+	BringEnabled: boolean,
+	AutoHopEnabled: boolean,
+}
+
+type HudHandles = {
+	Gui: ScreenGui,
+	Panel: Frame,
+	BodyFrame: Frame,
+	StatusLabel: TextLabel,
+	BringLabel: TextLabel,
+	StatLabel: TextLabel,
+	ToggleButton: TextButton,
+	CollapseButton: TextButton,
+	BringToggleButton: TextButton,
+	AutoHopToggleButton: TextButton,
+	CycleStatButton: TextButton,
+	HopButton: TextButton,
+}
+
+local StatOrder: { StatCategory } = {
+	"Melee",
+	"Defense",
+	"Sword",
+	"Gun",
+	"Demon Fruit",
+}
+
+local function isValidStatCategory(value: any): boolean
+	if type(value) ~= "string" then
+		return false
+	end
+	for _, item in ipairs(StatOrder) do
+		if item == value then
+			return true
+		end
+	end
+	return false
+end
+
+local HudStorageFile = "AxiomBloxHudState.json"
+local DefaultHudPosX = 18
+local DefaultHudPosY = 120
+
+local function getGlobalEnv(): { [string]: any }?
+	if type(getgenv) == "function" then
+		local ok, env = pcall(getgenv)
+		if ok and type(env) == "table" then
+			return env
+		end
+	end
+	return nil
+end
+
+local function loadPersistedHudState(): PersistedHudState
+	local fallback: PersistedHudState = {
+		PosX = DefaultHudPosX,
+		PosY = DefaultHudPosY,
+		Collapsed = false,
+		TargetStat = "Melee",
+		BringEnabled = true,
+		AutoHopEnabled = true,
+	}
+
+	local rawJson: string? = nil
+	if type(isfile) == "function" and type(readfile) == "function" then
+		local hasFileOk, exists = pcall(isfile, HudStorageFile)
+		if hasFileOk and exists then
+			local readOk, content = pcall(readfile, HudStorageFile)
+			if readOk and type(content) == "string" then
+				rawJson = content
+			end
+		end
+	end
+
+	if rawJson then
+		local decOk, decoded = pcall(function()
+			return HttpService:JSONDecode(rawJson)
+		end)
+		if decOk and type(decoded) == "table" then
+			local px = tonumber(decoded.PosX)
+			local py = tonumber(decoded.PosY)
+			if px and py then
+				fallback.PosX = math.clamp(px, 0, 2560)
+				fallback.PosY = math.clamp(py, 0, 1600)
+			end
+			if type(decoded.Collapsed) == "boolean" then
+				fallback.Collapsed = decoded.Collapsed
+			end
+			if isValidStatCategory(decoded.TargetStat) then
+				fallback.TargetStat = decoded.TargetStat :: StatCategory
+			end
+			if type(decoded.BringEnabled) == "boolean" then
+				fallback.BringEnabled = decoded.BringEnabled
+			end
+			if type(decoded.AutoHopEnabled) == "boolean" then
+				fallback.AutoHopEnabled = decoded.AutoHopEnabled
+			end
+			return fallback
+		end
+	end
+
+	local env = getGlobalEnv()
+	if env and type(env.__AxiomHudState) == "table" then
+		local cached = env.__AxiomHudState
+		local px = tonumber(cached.PosX)
+		local py = tonumber(cached.PosY)
+		if px and py then
+			fallback.PosX = px
+			fallback.PosY = py
+		end
+		if type(cached.Collapsed) == "boolean" then
+			fallback.Collapsed = cached.Collapsed
+		end
+		if isValidStatCategory(cached.TargetStat) then
+			fallback.TargetStat = cached.TargetStat :: StatCategory
+		end
+		if type(cached.BringEnabled) == "boolean" then
+			fallback.BringEnabled = cached.BringEnabled
+		end
+		if type(cached.AutoHopEnabled) == "boolean" then
+			fallback.AutoHopEnabled = cached.AutoHopEnabled
+		end
+	end
+
+	return fallback
+end
+
+local function savePersistedHudState(
+	posX: number,
+	posY: number,
+	collapsed: boolean,
+	targetStat: StatCategory,
+	bringEnabled: boolean,
+	autoHopEnabled: boolean
+): ()
+	local payload: PersistedHudState = {
+		PosX = math.floor(posX + 0.5),
+		PosY = math.floor(posY + 0.5),
+		Collapsed = collapsed,
+		TargetStat = targetStat,
+		BringEnabled = bringEnabled,
+		AutoHopEnabled = autoHopEnabled,
+	}
+
+	local env = getGlobalEnv()
+	if env then
+		env.__AxiomHudState = payload
+	end
+
+	if type(writefile) == "function" then
+		local encOk, encoded = pcall(function()
+			return HttpService:JSONEncode(payload)
+		end)
+		if encOk and type(encoded) == "string" then
+			pcall(writefile, HudStorageFile, encoded)
+		end
+	end
+end
+
+local function safeRequire(moduleName: string): any
+	local container = ReplicatedStorage:FindFirstChild("AxiomModules")
+	if container then
+		local mod = container:FindFirstChild(moduleName)
+		if mod and mod:IsA("ModuleScript") then
+			local ok, result = pcall(require, mod)
+			if ok then
+				return result
+			end
+		end
+	end
+	local env = getGlobalEnv()
+	if env and env[moduleName] then
+		return env[moduleName]
+	end
+	return nil
+end
+
+local QuestCatalog = safeRequire("QuestCatalog")
+local BringMobModule = safeRequire("BringMob")
+local AutoStatModule = safeRequire("AutoStat")
+
+if not QuestCatalog then
+	local PlaceToSea: { [number]: SeaId } = {
+		[2753915549] = "Sea1",
+		[4442272183] = "Sea2",
+		[7449423635] = "Sea3",
+	}
+
+	local Brackets: { QuestBracket } = {
+		{ Id = "s1_bandit_1", Sea = "Sea1", MinLevel = 1, MaxLevel = 9, QuestName = "BanditQuest1", QuestIndex = 1, EnemyName = "Bandit", QuestGiverPos = Vector3.new(1059, 15, 1550), FarmAnchorPos = Vector3.new(1145, 17, 1630) },
+		{ Id = "s1_monkey_1", Sea = "Sea1", MinLevel = 10, MaxLevel = 14, QuestName = "JungleQuest", QuestIndex = 1, EnemyName = "Monkey", QuestGiverPos = Vector3.new(-1598, 35, 153), FarmAnchorPos = Vector3.new(-1448, 22, 115) },
+		{ Id = "s1_gorilla_2", Sea = "Sea1", MinLevel = 15, MaxLevel = 29, QuestName = "JungleQuest", QuestIndex = 2, EnemyName = "Gorilla", QuestGiverPos = Vector3.new(-1598, 35, 153), FarmAnchorPos = Vector3.new(-1237, 6, -486) },
+		{ Id = "s1_pirate_1", Sea = "Sea1", MinLevel = 30, MaxLevel = 39, QuestName = "BuggyQuest1", QuestIndex = 1, EnemyName = "Pirate", QuestGiverPos = Vector3.new(-1141, 4, 3831), FarmAnchorPos = Vector3.new(-1103, 13, 3896) },
+		{ Id = "s1_brute_2", Sea = "Sea1", MinLevel = 40, MaxLevel = 59, QuestName = "BuggyQuest1", QuestIndex = 2, EnemyName = "Brute", QuestGiverPos = Vector3.new(-1141, 4, 3831), FarmAnchorPos = Vector3.new(-1140, 14, 4300) },
+		{ Id = "s2_raider_1", Sea = "Sea2", MinLevel = 700, MaxLevel = 724, QuestName = "Area1Quest", QuestIndex = 1, EnemyName = "Raider", QuestGiverPos = Vector3.new(-427, 73, 1835), FarmAnchorPos = Vector3.new(-745, 74, 2320) },
+		{ Id = "s2_mercenary_2", Sea = "Sea2", MinLevel = 725, MaxLevel = 774, QuestName = "Area1Quest", QuestIndex = 2, EnemyName = "Mercenary", QuestGiverPos = Vector3.new(-427, 73, 1835), FarmAnchorPos = Vector3.new(-975, 74, 2215) },
+		{ Id = "s2_zombie_1", Sea = "Sea2", MinLevel = 1000, MaxLevel = 1099, QuestName = "ZombieQuest", QuestIndex = 1, EnemyName = "Zombie", QuestGiverPos = Vector3.new(-5497, 48, -795), FarmAnchorPos = Vector3.new(-5650, 48, -780) },
+		{ Id = "s3_pirate_millionaire_1", Sea = "Sea3", MinLevel = 1500, MaxLevel = 1524, QuestName = "PiratePortQuest", QuestIndex = 1, EnemyName = "Pirate Millionaire", QuestGiverPos = Vector3.new(-289, 43, 5579), FarmAnchorPos = Vector3.new(-420, 44, 5460) },
+		{ Id = "s3_tiki_skeleton_1", Sea = "Sea3", MinLevel = 2075, MaxLevel = 2600, QuestName = "TikiQuest1", QuestIndex = 1, EnemyName = "Reborn Skeleton", QuestGiverPos = Vector3.new(-16547, 55, 1052), FarmAnchorPos = Vector3.new(-16720, 56, 1280) },
+	}
+
+	QuestCatalog = {
+		DetectSea = function(placeId: number?): SeaId
+			return PlaceToSea[placeId or game.PlaceId] or "Sea1"
+		end,
+		ResolveForLevel = function(sea: SeaId, level: number): QuestBracket
+			for _, item in ipairs(Brackets) do
+				if item.Sea == sea and level >= item.MinLevel and level <= item.MaxLevel then
+					return item
+				end
+			end
+			for _, item in ipairs(Brackets) do
+				if item.Sea == sea then
+					return item
+				end
+			end
+			return Brackets[1]
+		end,
+	}
+end
+
+if not BringMobModule then
+	local GoldenAngle = 2.3999632
+	local FallbackBring = {}
+	FallbackBring.__index = FallbackBring
+
+	function FallbackBring.new()
+		return setmetatable({
+			Config = { Enabled = true, BringRadius = 150, SpreadRadius = 1.5, AnchorOffset = Vector3.new(0, 0, -4), DisableCollision = true },
+			Stats = { BroughtCount = 0 },
+		}, FallbackBring)
+	end
+
+	function FallbackBring:SetEnabled(enabled: boolean): ()
+		self.Config.Enabled = enabled
+		if not enabled and self.Stats then
+			self.Stats.BroughtCount = 0
+		end
+	end
+
+	function FallbackBring:Step(anchorPos: Vector3, enemyName: string, primaryTarget: Model?): number
+		if not self.Config.Enabled then
+			self.Stats.BroughtCount = 0
+			return 0
+		end
+		local enemies = Workspace:FindFirstChild("Enemies")
+		if not enemies then
+			self.Stats.BroughtCount = 0
+			return 0
+		end
+		local needle = string.lower(enemyName)
+		local gatherPos = anchorPos + self.Config.AnchorOffset
+		local slot = 0
+		local count = 0
+		for _, mob in ipairs(enemies:GetChildren()) do
+			if mob:IsA("Model") and string.find(string.lower(mob.Name), needle, 1, true) then
+				local hum = mob:FindFirstChildOfClass("Humanoid")
+				local hrp = mob:FindFirstChild("HumanoidRootPart")
+				if hum and hrp and hrp:IsA("BasePart") and hum.Health > 0 then
+					if (hrp.Position - gatherPos).Magnitude <= self.Config.BringRadius then
+						hrp.AssemblyLinearVelocity = Vector3.zero
+						hrp.AssemblyAngularVelocity = Vector3.zero
+						if mob == primaryTarget then
+							hrp.CFrame = CFrame.new(gatherPos)
+						else
+							slot += 1
+							local ang = slot * GoldenAngle
+							hrp.CFrame = CFrame.new(gatherPos + Vector3.new(math.cos(ang) * self.Config.SpreadRadius, 0, math.sin(ang) * self.Config.SpreadRadius))
+						end
+						count += 1
+					end
+				end
+			end
+		end
+		self.Stats.BroughtCount = count
+		return count
+	end
+
+	BringMobModule = FallbackBring
+end
+
+if not AutoStatModule then
+	local FallbackStat = {}
+	FallbackStat.__index = FallbackStat
+
+	function FallbackStat.new()
+		return setmetatable({
+			Config = { Enabled = true, TargetStat = "Melee" :: StatCategory, PointsPerStep = 1, PollInterval = 1.2 },
+			LastCheck = 0,
+			Stats = { TotalAllocated = 0 },
+		}, FallbackStat)
+	end
+
+	function FallbackStat:SetTargetStat(statName: StatCategory): ()
+		self.Config.TargetStat = statName
+	end
+
+	function FallbackStat:Step(now: number?): number
+		local t = now or os.clock()
+		if not self.Config.Enabled or (t - self.LastCheck) < self.Config.PollInterval then
+			return 0
+		end
+		self.LastCheck = t
+		local data = LocalPlayer:FindFirstChild("Data")
+		local points = data and data:FindFirstChild("Points")
+		local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+		local comm = remotes and remotes:FindFirstChild("CommF_")
+		if points and points:IsA("IntValue") and points.Value > 0 and comm and comm:IsA("RemoteFunction") then
+			local add = math.min(points.Value, self.Config.PointsPerStep)
+			pcall(function()
+				comm:InvokeServer("AddPoint", self.Config.TargetStat, add)
+			end)
+			self.Stats.TotalAllocated += add
+			return add
+		end
+		return 0
+	end
+
+	AutoStatModule = FallbackStat
+end
+
+local initialHud = loadPersistedHudState()
+
+local Config = {
+	Enabled = true,
+	ToggleKey = Enum.KeyCode.RightControl,
+	CollapseKey = Enum.KeyCode.RightShift,
+	FollowDistance = 6.5,
+	FollowHeight = 5.0,
+	AttackCooldown = 0.14,
+	SkillInterval = 2.2,
+	QuestPollInterval = 1.5,
+	HudInterval = 0.15,
+	UseSkills = { "Z", "X", "C" },
+	MaxSearchRadius = 850,
+	AutoServerHop = initialHud.AutoHopEnabled,
+	EmptyTicksBeforeHop = 240,
+	MaxServerPlayers = 10,
+}
+
+local bringSystem = BringMobModule.new({
+	Enabled = initialHud.BringEnabled,
+	BringRadius = 150,
+	SpreadRadius = 1.5,
+	AnchorOffset = Vector3.new(0, 0, -4),
+	DisableCollision = true,
+	FreezeVelocity = true,
+})
+
+local statSystem = AutoStatModule.new({
+	Enabled = true,
+	TargetStat = initialHud.TargetStat,
+	PointsPerStep = 1,
+	PollInterval = 1.2,
+})
+
+local State = {
+	Running = Config.Enabled,
+	Collapsed = initialHud.Collapsed,
+	HudPosX = initialHud.PosX,
+	HudPosY = initialHud.PosY,
+	BringEnabled = initialHud.BringEnabled,
+	AutoHopEnabled = initialHud.AutoHopEnabled,
+	CurrentSea = QuestCatalog.DetectSea() :: SeaId,
+	CurrentTarget = nil :: Model?,
+	StatIndex = 1,
+	LastAttack = 0,
+	LastSkill = 0,
+	LastQuestCheck = 0,
+	LastHudUpdate = 0,
+	LastHudSave = 0,
+	SkillIndex = 1,
+	EmptyTicks = 0,
+	Hopping = false,
+	Hud = nil :: HudHandles?,
+}
+
+local function getCurrentStat(): StatCategory
+	return StatOrder[State.StatIndex]
+end
+
+local function applyTargetStatToSystem(statName: StatCategory): ()
+	if type(statSystem.SetTargetStat) == "function" then
+		statSystem:SetTargetStat(statName)
+	elseif statSystem.Config then
+		statSystem.Config.TargetStat = statName
+	end
+end
+
+local function syncStatIndexFromInitial(target: StatCategory): ()
+	for idx, name in ipairs(StatOrder) do
+		if name == target then
+			State.StatIndex = idx
+			applyTargetStatToSystem(name)
+			return
+		end
+	end
+	State.StatIndex = 1
+	applyTargetStatToSystem(StatOrder[1])
+end
+
+syncStatIndexFromInitial(initialHud.TargetStat)
+
+local function getHudParent(): Instance
+	local ok, core = pcall(function()
+		return CoreGui
+	end)
+	if ok and core then
+		return core
+	end
+	return LocalPlayer:WaitForChild("PlayerGui")
+end
+
+local function persistCurrentHud(force: boolean?): ()
+	local now = os.clock()
+	if not force and (now - State.LastHudSave) < 0.25 then
+		return
+	end
+	State.LastHudSave = now
+	local hud = State.Hud
+	if hud and hud.Panel then
+		State.HudPosX = hud.Panel.Position.X.Offset
+		State.HudPosY = hud.Panel.Position.Y.Offset
+	end
+	savePersistedHudState(
+		State.HudPosX,
+		State.HudPosY,
+		State.Collapsed,
+		getCurrentStat(),
+		State.BringEnabled,
+		State.AutoHopEnabled
+	)
+end
+
+local function applyHudCollapse(collapsed: boolean, shouldSave: boolean?): ()
+	State.Collapsed = collapsed
+	local hud = State.Hud
+	if not hud then
+		return
+	end
+	hud.BodyFrame.Visible = not collapsed
+	hud.Panel.Size = collapsed and UDim2.fromOffset(316, 40) or UDim2.fromOffset(316, 196)
+	hud.CollapseButton.Text = collapsed and "+" or "-"
+	if shouldSave ~= false then
+		persistCurrentHud(true)
+	end
+end
+
+local function refreshHud(now: number, force: boolean?): ()
+	local hud = State.Hud
+	if not hud then
+		return
+	end
+	if not force and (now - State.LastHudUpdate) < Config.HudInterval then
+		return
+	end
+	State.LastHudUpdate = now
+
+	local modeText = State.Hopping and "ĐỔI SERVER" or (State.Running and "ĐANG CHẠY" or "TẠM DỪNG")
+	hud.StatusLabel.Text = string.format("%s | %s [%s]", modeText, State.CurrentSea, Config.ToggleKey.Name)
+	hud.StatusLabel.TextColor3 = State.Hopping
+		and Color3.fromRGB(245, 198, 92)
+		or (State.Running and Color3.fromRGB(105, 235, 145) or Color3.fromRGB(245, 110, 110))
+
+	local broughtCount = State.BringEnabled and ((bringSystem.Stats and bringSystem.Stats.BroughtCount) or 0) or 0
+	local targetLabel = (State.CurrentTarget and State.CurrentTarget.Name) or "Không có"
+	hud.BringLabel.Text = string.format("Gom quái: %d con | Mục tiêu: %s", broughtCount, targetLabel)
+
+	local totalAllocated = (statSystem.Stats and statSystem.Stats.TotalAllocated) or 0
+	local activeStat = getCurrentStat()
+	hud.StatLabel.Text = string.format("Chỉ số: %s | Đã cộng: %d", activeStat, totalAllocated)
+	hud.CycleStatButton.Text = activeStat
+
+	hud.ToggleButton.Text = State.Running and "TẮT" or "BẬT"
+	hud.ToggleButton.BackgroundColor3 = State.Running and Color3.fromRGB(185, 52, 52) or Color3.fromRGB(42, 148, 82)
+
+	hud.BringToggleButton.Text = State.BringEnabled and "GOM: BẬT" or "GOM: TẮT"
+	hud.BringToggleButton.BackgroundColor3 = State.BringEnabled
+		and Color3.fromRGB(45, 118, 92)
+		or Color3.fromRGB(92, 52, 58)
+
+	hud.AutoHopToggleButton.Text = State.AutoHopEnabled and "AUTO HOP: BẬT" or "AUTO HOP: TẮT"
+	hud.AutoHopToggleButton.BackgroundColor3 = State.AutoHopEnabled
+		and Color3.fromRGB(52, 98, 138)
+		or Color3.fromRGB(82, 62, 98)
+
+	hud.HopButton.Text = State.Hopping and "ĐANG HOP..." or "HOP SERVER"
+	hud.HopButton.BackgroundColor3 = State.Hopping and Color3.fromRGB(115, 88, 36) or Color3.fromRGB(58, 92, 156)
+end
+
+local function setBringEnabled(enabled: boolean, shouldSave: boolean?): ()
+	State.BringEnabled = enabled
+	if type(bringSystem.SetEnabled) == "function" then
+		bringSystem:SetEnabled(enabled)
+	elseif bringSystem.Config then
+		bringSystem.Config.Enabled = enabled
+	end
+	if not enabled and bringSystem.Stats then
+		bringSystem.Stats.BroughtCount = 0
+	end
+	if shouldSave ~= false then
+		persistCurrentHud(true)
+	end
+	refreshHud(os.clock(), true)
+end
+
+local function setAutoHopEnabled(enabled: boolean, shouldSave: boolean?): ()
+	State.AutoHopEnabled = enabled
+	Config.AutoServerHop = enabled
+	if not enabled then
+		State.EmptyTicks = 0
+	end
+	if shouldSave ~= false then
+		persistCurrentHud(true)
+	end
+	refreshHud(os.clock(), true)
+end
+
+setBringEnabled(State.BringEnabled, false)
+setAutoHopEnabled(State.AutoHopEnabled, false)
+
+local function cycleTargetStat(): ()
+	State.StatIndex = (State.StatIndex % #StatOrder) + 1
+	local nextStat = getCurrentStat()
+	applyTargetStatToSystem(nextStat)
+	persistCurrentHud(true)
+	refreshHud(os.clock(), true)
+end
+
+local function setRunning(enabled: boolean): ()
+	State.Running = enabled
+	if not enabled then
+		State.CurrentTarget = nil
+		State.EmptyTicks = 0
+		if bringSystem.Stats then
+			bringSystem.Stats.BroughtCount = 0
+		end
+	end
+	refreshHud(os.clock(), true)
+end
+
+local function hopServer(): ()
+	if State.Hopping then
+		return
+	end
+	State.Hopping = true
+	persistCurrentHud(true)
+	refreshHud(os.clock(), true)
+	task.spawn(function()
+		local placeId = game.PlaceId
+		local currentJob = game.JobId
+		local cursor: string? = nil
+		for _ = 1, 5 do
+			local url = string.format(
+				"https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Asc&limit=100%s",
+				placeId,
+				cursor and ("&cursor=" .. HttpService:UrlEncode(cursor)) or ""
+			)
+			local ok, raw = pcall(function()
+				return game:HttpGet(url)
+			end)
+			if not ok or type(raw) ~= "string" then
+				break
+			end
+			local decodedOk, data = pcall(function()
+				return HttpService:JSONDecode(raw)
+			end)
+			if not decodedOk or type(data) ~= "table" or type(data.data) ~= "table" then
+				break
+			end
+			for _, srv in ipairs(data.data) do
+				local id = srv.id
+				local playing = tonumber(srv.playing) or 999
+				local maxPlayers = tonumber(srv.maxPlayers) or 12
+				if type(id) == "string" and id ~= currentJob and playing < maxPlayers and playing <= Config.MaxServerPlayers then
+					pcall(function()
+						TeleportService:TeleportToPlaceInstance(placeId, id, LocalPlayer)
+					end)
+					task.wait(4)
+				end
+			end
+			cursor = data.nextPageCursor
+			if not cursor then
+				break
+			end
+		end
+		State.Hopping = false
+		State.EmptyTicks = 0
+		refreshHud(os.clock(), true)
+	end)
+end
+
+local function mountHud(): HudHandles
+	local parent = getHudParent()
+	local old = parent:FindFirstChild("AxiomMainHud")
+	if old then
+		old:Destroy()
+	end
+
+	local gui = Instance.new("ScreenGui")
+	gui.Name = "AxiomMainHud"
+	gui.ResetOnSpawn = false
+	gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+	gui.Parent = parent
+
+	local panel = Instance.new("Frame")
+	panel.Name = "Panel"
+	panel.Size = UDim2.fromOffset(316, 196)
+	panel.Position = UDim2.fromOffset(State.HudPosX, State.HudPosY)
+	panel.BackgroundColor3 = Color3.fromRGB(16, 18, 24)
+	panel.BackgroundTransparency = 0.12
+	panel.BorderSizePixel = 0
+	panel.Active = true
+	panel.Draggable = true
+	panel.Parent = gui
+
+	panel:GetPropertyChangedSignal("Position"):Connect(function()
+		State.HudPosX = panel.Position.X.Offset
+		State.HudPosY = panel.Po
